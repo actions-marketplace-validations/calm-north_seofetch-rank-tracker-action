@@ -1,0 +1,62 @@
+name: seofetch rank tracker
+description: Track your Google rankings daily for a list of keywords and commit the history as CSV and JSON.
+author: seofetch
+branding:
+  icon: trending-up
+  color: green
+inputs:
+  api-key:
+    description: Your seofetch API key. Pass it from a repository secret.
+    required: true
+  keywords-file:
+    description: UTF-8 text file, one keyword per line.
+    required: true
+  domain:
+    description: Host to look for, such as example.com. www counts as the same site, other subdomains do not.
+    required: true
+  location:
+    description: Google Ads geotarget ID.
+    default: "2840"
+  language:
+    description: Language code.
+    default: en
+  device:
+    description: Device. Only desktop is offered.
+    default: desktop
+  depth:
+    description: Results to search, 10 or 100.
+    default: "10"
+  output-dir:
+    description: Folder for the result files.
+    default: ranks
+  max-credits:
+    description: Stop before the first call if the run would cost more than this.
+    required: true
+  max-per-hour:
+    description: Most calls in any hour.
+    default: "90"
+  concurrency:
+    description: Calls in progress at once.
+    default: "2"
+outputs:
+  credits-charged:
+    description: Sum of credits.charged over the responses of this run.
+    value: ${{ steps.track.outputs.credits-charged }}
+runs:
+  using: composite
+  steps:
+    - id: track
+      shell: bash
+      env:
+        SEOFETCH_API_KEY: ${{ inputs.api-key }}
+        INPUT_KEYWORDS_FILE: ${{ inputs.keywords-file }}
+        INPUT_DOMAIN: ${{ inputs.domain }}
+        INPUT_LOCATION: ${{ inputs.location }}
+        INPUT_LANGUAGE: ${{ inputs.language }}
+        INPUT_DEVICE: ${{ inputs.device }}
+        INPUT_DEPTH: ${{ inputs.depth }}
+        INPUT_OUTPUT_DIR: ${{ inputs.output-dir }}
+        INPUT_MAX_CREDITS: ${{ inputs.max-credits }}
+        INPUT_MAX_PER_HOUR: ${{ inputs.max-per-hour }}
+        INPUT_CONCURRENCY: ${{ inputs.concurrency }}
+      run: python3 -I "$GITHUB_ACTION_PATH/track.py"
