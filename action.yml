@@ -40,8 +40,11 @@ inputs:
     default: "2"
 outputs:
   credits-charged:
-    description: Sum of credits.charged over the responses of this run.
+    description: Credits charged in the answers this run received. After a reconnect, the request's own charge.
     value: ${{ steps.track.outputs.credits-charged }}
+  uncertain-calls:
+    description: Searches that ended without a known charge (no answer, or an answer without one). Check the seofetch usage page for these.
+    value: ${{ steps.track.outputs.uncertain-calls }}
 runs:
   using: composite
   steps:

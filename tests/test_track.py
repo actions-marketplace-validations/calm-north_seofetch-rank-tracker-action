@@ -115,8 +115,11 @@ class Run(Base):
         self.assertEqual(self.run_action(), 0, self.log)
         expected = {"date": "2026-12-28", "query": "shoes", "device": "desktop",
                     "location": "2840", "language": "en", "depth": 10, "rank": 2,
-                    "url": "https://www.a.com/page", "status": "ranked"}
-        self.assertEqual(self.rows(), [expected])
+                    "url": "https://www.a.com/page", "status": "ranked", "domain": "a.com"}
+        # CONTRACT CHANGE (1.1.0): domain is the last column; latest.json alone
+        # adds when the keyword was last checked and what that check found.
+        self.assertEqual(self.rows(), [{**expected, "checked": "2026-12-28",
+                                        "checked_status": "ranked"}])
         self.assertEqual(self.rows("2026-12-28.json"), [expected])
         with open(self.out / "2026-12-28.csv", newline="", encoding="utf-8") as fh:
             table = list(csv.DictReader(fh))
@@ -180,27 +183,42 @@ class Run(Base):
         self.assertEqual(self.rows()[0]["date"], "2026-12-28")
         self.assertEqual(self.rows("2026-12-29.json")[0]["status"], "no_data")
 
-    def test_same_day_rerun_keeps_ranks_and_reuses_the_key(self):
-        """Why: a second run must not buy the day again or lose rows for
-        keywords since removed from the file.
-        Falsified by: writing the dated file from this run's rows only."""
+    def test_same_day_rerun_keeps_ranks_and_skips_measured_keywords(self):
+        """Why: a second run must not search a keyword measured today again
+        (the answer would be the same stored one) or lose rows for keywords
+        since removed from the file.
+        Falsified by: writing the dated file from this run's rows only, or
+        searching every keyword on a rerun."""
         self.stub.script["shoes"] = [RANKED]
         self.stub.script["boots"] = [ok([organic(3, "https://a.com/b")])]
         self.run_action(("shoes", "boots"), INPUT_CONCURRENCY="1")
-        self.run_action(("shoes",))
+        self.assertEqual(self.run_action(("shoes",)), 0, self.log)
         self.assertEqual({r["query"]: r["rank"] for r in self.rows("2026-12-28.json")},
                          {"shoes": 2, "boots": 3})
-        self.assertEqual(self.stub.keys()[0], self.stub.keys()[2])
+        self.assertEqual(len(self.stub.calls), 2)
+        self.assertIn("1 keywords already measured today; 0 to search", self.log)
 
-    def test_409_never_blanks_a_ranked_row(self):
+    def test_rerun_after_no_data_reuses_the_key(self):
+        """Why: an unmeasured keyword is asked again under the same key, so a
+        stored answer is replayed rather than bought twice.
+        Falsified by: a fresh key on every run."""
+        self.stub.script["shoes"] = [ok(None), RANKED]
+        self.run_action()
+        self.run_action()
+        self.assertEqual(len(self.stub.calls), 2)
+        self.assertEqual(self.stub.keys()[0], self.stub.keys()[1])
+        self.assertEqual(self.rows("2026-12-28.json")[0]["rank"], 2)
+
+    def test_409_never_blanks_an_earlier_answer(self):
         """Why: after 6 h the same key answers 409 with no result; the earlier
-        answer is still the day's answer.
+        answer is still the day's answer. (A measured keyword is not asked
+        again at all; no_data is, so it can meet the 409.)
         Falsified by: letting an error row replace any existing row."""
-        self.stub.script["shoes"] = [RANKED, error(409, "idempotency_key_result_expired")]
+        self.stub.script["shoes"] = [ok(None), error(409, "idempotency_key_result_expired")]
         self.run_action()
         self.assertEqual(self.run_action(), 0, self.log)
-        self.assertEqual(self.rows()[0]["rank"], 2)
-        self.assertEqual(self.rows("2026-12-28.json")[0]["status"], "ranked")
+        self.assertIn("kept the earlier result", self.log)
+        self.assertEqual(self.rows("2026-12-28.json")[0]["status"], "no_data")
         self.assertEqual(len(self.stub.calls), 2)  # no retry on 409
 
     def test_other_4xx_stops_with_code_message_and_balance(self):
@@ -224,7 +242,7 @@ class Run(Base):
         with mock.patch.object(track, "write", side_effect=OSError("disk full")):
             with self.assertRaises(OSError):
                 self.run_action()
-        self.assertEqual(self.output(), "credits-charged=1\n")
+        self.assertEqual(self.output(), "credits-charged=1\nuncertain-calls=0\n")
 
     def test_a_malformed_result_url_is_not_a_match(self):
         """Why: one unparsable URL in a result page must not lose a run that is
@@ -391,3 +409,215 @@ class ActionFile(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Ownership(Base):
+    def test_a_second_site_in_the_same_folder_stops_before_any_call(self):
+        """Why: rows are keyed by site; a second site writing into the folder
+        would either overwrite the first site's rank or show it as its own.
+        Falsified by: leaving the domain out of identity() and the guard."""
+        self.stub.script["shoes"] = [RANKED]
+        self.run_action()
+        before = (self.out / "latest.json").read_text(encoding="utf-8")
+        calls = len(self.stub.calls)
+        self.assertEqual(self.run_action(INPUT_DOMAIN="b.com"), 1)
+        self.assertEqual(len(self.stub.calls), calls)
+        self.assertIn("holds results for a.com, not b.com", self.log)
+        self.assertEqual((self.out / "latest.json").read_text(encoding="utf-8"), before)
+
+    def test_www_and_case_are_the_same_site(self):
+        """Why: configuring www.A.com after a.com is the same site, not a
+        foreign one.
+        Falsified by: storing the domain exactly as typed."""
+        self.stub.script["shoes"] = [RANKED]
+        self.run_action()
+        self.assertEqual(self.run_action(INPUT_DOMAIN="www.A.com"), 0, self.log)
+        self.assertEqual({r["domain"] for r in self.rows()}, {"a.com"})
+
+    def test_version_1_0_0_rows_without_a_domain_stop_the_run(self):
+        """Why: such rows cannot say which site they belong to; adopting them
+        silently could attach another site's rank.
+        Falsified by: treating a missing domain as the configured one."""
+        self.out.mkdir()
+        legacy = [{"date": "2026-12-27", "query": "shoes", "device": "desktop",
+                   "location": "2840", "language": "en", "depth": 10, "rank": 2,
+                   "url": "https://a.com/", "status": "ranked"}]
+        (self.out / "latest.json").write_text(json.dumps(legacy), encoding="utf-8")
+        self.assertEqual(self.run_action(), 1)
+        self.assertEqual(self.stub.calls, [])
+        self.assertIn("without a domain, written by version 1.0.0", self.log)
+        self.assertEqual(self.rows(), legacy)
+
+    def test_two_sites_in_two_folders_share_the_paid_search(self):
+        """Why: the search is the same for every site; a second site on the
+        same day reuses the request key, so seofetch replays it.
+        Falsified by: adding the domain to the request key."""
+        self.stub.script["shoes"] = [RANKED]
+        self.run_action()
+        self.out = self.dir / "ranks-other"
+        self.run_action(INPUT_DOMAIN="other.com", INPUT_OUTPUT_DIR=str(self.out))
+        self.assertEqual(self.stub.keys()[0], self.stub.keys()[1])
+        self.assertEqual((self.rows()[0]["domain"], self.rows()[0]["rank"]), ("other.com", 1))
+
+
+class Gaps(Base):
+    def test_no_data_never_replaces_not_ranked(self):
+        """Why: a complete result set without the site is a measurement; a
+        later empty answer is not, and must not erase it.
+        Falsified by: letting no_data replace anything but ranked."""
+        self.stub.script["shoes"] = [ok([organic(1, "https://other.com/")]), ok(None)]
+        self.run_action()
+        self.run_action()
+        self.assertEqual(self.rows("2026-12-28.json")[0]["status"], "not_ranked")
+        self.run_action(day=datetime.date(2026, 12, 29))
+        row = self.rows()[0]
+        self.assertEqual((row["status"], row["date"], row["checked"], row["checked_status"]),
+                         ("not_ranked", "2026-12-28", "2026-12-29", "no_data"))
+
+    def test_latest_says_when_a_kept_rank_was_last_checked(self):
+        """Why: a kept rank must not look like today's measurement; checked
+        shows today's attempt and what it found.
+        Falsified by: copying the kept row into latest.json unchanged."""
+        self.stub.script["shoes"] = [RANKED, error(502, "upstream_error")]
+        self.run_action()
+        self.assertEqual(self.run_action(day=datetime.date(2026, 12, 29)), 1)
+        row = self.rows()[0]
+        self.assertEqual((row["status"], row["rank"], row["date"], row["checked"],
+                          row["checked_status"]),
+                         ("ranked", 2, "2026-12-28", "2026-12-29", "error"))
+        self.assertNotIn("checked", self.rows("2026-12-28.json")[0])
+
+
+class Interrupted(Base):
+    def test_a_cancelled_run_keeps_what_it_already_paid_for(self):
+        """Why: GitHub stops a job after 6 hours, or on a cancel; a run that
+        writes only at the end loses every search it paid for (measured: 542
+        paid searches, 0 rows saved, for 1,000 keywords at 90 an hour).
+        Falsified by: writing the files only after the last keyword."""
+        self.stub.script["a"] = [RANKED]
+        cancel = KeyboardInterrupt()
+
+        def sleep(seconds):
+            raise cancel
+
+        (self.dir / "keywords.txt").write_text("a\nb\nc\n", encoding="utf-8")
+        env = {"SEOFETCH_API_KEY": KEY, "INPUT_KEYWORDS_FILE": str(self.dir / "keywords.txt"),
+               "INPUT_DOMAIN": "a.com", "INPUT_OUTPUT_DIR": str(self.out),
+               "INPUT_MAX_CREDITS": "100", "INPUT_MAX_PER_HOUR": "1",
+               "INPUT_CONCURRENCY": "1"}
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(KeyboardInterrupt):
+            track.main(env, base_url=self.stub.url, today=DAY, sleep=sleep, clock=self.clock)
+        self.assertEqual([(r["query"], r["rank"]) for r in self.rows("2026-12-28.json")],
+                         [("a", 2)])
+        self.assertEqual([r["query"] for r in self.rows()], ["a"])
+        # The same-day rerun resumes: "a" is not searched again.
+        self.stub.script["b"] = [RANKED]
+        self.stub.script["c"] = [RANKED]
+        calls = len(self.stub.calls)
+        self.assertEqual(self.run_action(("a", "b", "c"), INPUT_CONCURRENCY="1"), 0, self.log)
+        self.assertEqual(sorted(q for _, _, b in self.stub.calls[calls:] for q in [b["query"]]),
+                         ["b", "c"])
+        self.assertEqual([r["query"] for r in self.rows()], ["a", "b", "c"])
+
+    def test_files_are_written_during_a_long_run(self):
+        """Why: a hard kill skips every finally; checkpoints bound the loss to
+        about a minute of results.
+        Falsified by: removing the CHECKPOINT_S flush."""
+        for q in "abc":
+            self.stub.script[q] = [RANKED]
+        seen, wrote = [], threading.Event()
+        real_write = track.write
+
+        def spy(path, text):
+            seen.append((path.name, len(self.stub.calls)))
+            wrote.set()
+            real_write(path, text)
+
+        def sleep(seconds):
+            # The hour passes; the worker then holds until something is
+            # written (2 s at most), so the order below is deterministic.
+            self.clock.sleep(seconds)
+            wrote.wait(2)
+
+        (self.dir / "keywords.txt").write_text("a\nb\nc\n", encoding="utf-8")
+        env = {"SEOFETCH_API_KEY": KEY, "INPUT_KEYWORDS_FILE": str(self.dir / "keywords.txt"),
+               "INPUT_DOMAIN": "a.com", "INPUT_OUTPUT_DIR": str(self.out),
+               "INPUT_MAX_CREDITS": "100", "INPUT_MAX_PER_HOUR": "1",
+               "INPUT_CONCURRENCY": "1"}
+        with mock.patch.object(track, "write", spy), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(track.main(env, base_url=self.stub.url, today=DAY, sleep=sleep,
+                                        clock=self.clock), 0)
+        # (file, searches sent so far): the first write follows the first search.
+        self.assertEqual(seen[0], ("2026-12-28.json", 1), seen)
+
+
+class Charges(Base):
+    def run_with_summary(self, *keywords, **env):
+        summary = self.dir / "summary.md"
+        code = self.run_action(keywords or ("shoes",), GITHUB_STEP_SUMMARY=str(summary), **env)
+        return code, summary.read_text(encoding="utf-8")
+
+    def test_a_missing_charge_is_uncertain_never_free(self):
+        """Why: an answer without credits.charged says nothing about cost;
+        counting it as 0 would under-report spend.
+        Falsified by: .get("charged", 0)."""
+        self.stub.script["shoes"] = [(200, {"request_id": "req_x", "data": {"items": []}})]
+        _, summary = self.run_with_summary()
+        self.assertIn("credits-charged=0\nuncertain-calls=1\n", self.output())
+        self.assertIn("| Searches with an unknown charge | 1 |", summary)
+
+    def test_a_reconnect_counts_what_the_request_cost(self):
+        """Why: after a dropped connection the retry is a replay, charged 0;
+        request_charged is what this run's search cost (seofetch contract:
+        count request_charged once per request_id).
+        Falsified by: summing credits.charged only."""
+        replay = (200, {"request_id": "req_x", "credits": {"charged": 0, "request_charged": 10,
+                                                           "balance": 1}, "data": {"items": []}})
+        self.stub.script["shoes"] = [error(502, "connection_timeout"), replay]
+        self.run_action(INPUT_DEPTH="100")
+        self.assertIn("credits-charged=10\nuncertain-calls=0\n", self.output())
+
+    def test_a_search_that_never_answers_is_uncertain(self):
+        """Why: a request the server may have started, with no answer, might
+        have been charged.
+        Falsified by: counting only received responses and nothing else."""
+        self.stub.script["shoes"] = [DROP]
+        self.run_action()
+        self.assertIn("uncertain-calls=1\n", self.output())
+
+    def test_a_refunded_failure_is_not_uncertain(self):
+        """Why: upstream_error is refunded before it is answered; flagging it
+        would make every outage look like unknown spend.
+        Falsified by: marking every 5xx uncertain."""
+        self.stub.script["shoes"] = [error(502, "upstream_error")]
+        self.run_action()
+        self.assertIn("uncertain-calls=0\n", self.output())
+
+    def test_summary_counts_without_naming_keywords(self):
+        """Why: the summary is visible to everyone who can see the run; it
+        says what happened, not which keywords a business tracks.
+        Falsified by: listing queries in the summary."""
+        self.stub.script["secret plan"] = [RANKED]
+        self.stub.script["gap"] = [ok(None)]
+        self.stub.script["down"] = [error(502, "upstream_error")]
+        code, summary = self.run_with_summary("secret plan", "gap", "down", INPUT_CONCURRENCY="1")
+        self.assertEqual(code, 1)
+        for line in ("| Measured today (ranked or not ranked) | 1 |",
+                     "| No data reported (an earlier answer, if any, is kept) | 1 |",
+                     "| Failed (an earlier answer, if any, is kept) | 1 |",
+                     "| Credits charged in received responses | 2 |"):
+            self.assertIn(line, summary)
+        self.assertNotIn("secret", summary)
+        _, again = self.run_with_summary("secret plan", "gap", "down", INPUT_CONCURRENCY="1")
+        self.assertIn("| Already measured earlier today, not searched again | 1 |", again)
+
+
+class Budget(Base):
+    def test_exactly_at_max_credits_runs_and_repeats_are_not_counted(self):
+        """Why: max-credits is the most a run may cost, so a run that costs
+        exactly that may go ahead; a keyword listed twice is searched (and
+        priced) once.
+        Falsified by: `estimate >= max_credits`, or pricing raw lines."""
+        self.assertEqual(self.run_action(("a", "b", "a", " b "), INPUT_DEPTH="100",
+                                         INPUT_MAX_CREDITS="20"), 0, self.log)
+        self.assertEqual(sorted(b["query"] for _, _, b in self.stub.calls), ["a", "b"])
